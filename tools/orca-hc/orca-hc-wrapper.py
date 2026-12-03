@@ -122,15 +122,13 @@ VALUES = {
 WORKER_APPROVAL = {
     "claude": "--dangerously-skip-permissions",
     "codex": "--dangerously-bypass-approvals-and-sandbox",
-    "pi": "--approve",
     "omp": "--auto-approve",
     "opencode2": "--auto",
 }
-WORKER_APPROVAL_ALIASES = {"codex": {"--yolo"}, "pi": {"-a"}, "omp": {"--yolo"}}
+WORKER_APPROVAL_ALIASES = {"codex": {"--yolo"}, "omp": {"--yolo"}}
 WORKER_APPROVAL_CONFLICTS = {
     "claude": {"--permission-mode"},
     "codex": {"-a", "--ask-for-approval", "-s", "--sandbox", "--approve-for-me", "--not-so-yolo"},
-    "pi": {"--no-approve", "-na"},
     "omp": {"--approval-mode"},
 }
 
@@ -149,10 +147,10 @@ def diagnostic(message):
 def interactive_flags(agent, args, *, worker=False):
     options = []
     switches = FLAGS[agent]
-    if worker:
+    if worker and agent == "pi":
+        switches = switches | {"--no-approve", "-na"}
+    elif worker:
         switches = switches | {WORKER_APPROVAL[agent]} | WORKER_APPROVAL_ALIASES.get(agent, set())
-        if agent == "pi":
-            switches |= WORKER_APPROVAL_CONFLICTS[agent]
     prompt = False
     resume = False
     index = 0
@@ -203,7 +201,9 @@ def interactive_flags(agent, args, *, worker=False):
 
 
 def worker_approval_args(agent, flags):
-    default = WORKER_APPROVAL[agent]
+    default = WORKER_APPROVAL.get(agent)
+    if default is None:
+        return []
     conflicts = WORKER_APPROVAL_CONFLICTS.get(agent, set())
     for flag in flags:
         if flag in conflicts:

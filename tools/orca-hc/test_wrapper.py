@@ -264,6 +264,7 @@ class DirectTests(Installation):
                 [b"-p", b""], [b"--model=a/b", b"--print", b"a prompt"],
                 [b"--mode", b"json"], [b"--mode=rpc"], [b"--mode=unknown"],
                 [b"--", b"--mode=rpc"], [b"--version"], [b"auth"], [b"--future-option"], [b"--mode"],
+                [b"--no-approve"], [b"-na"],
             ],
             "omp": [
                 [b"-p", b""], [b"--print", b"a prompt"], [b"--mode=json"],
@@ -399,8 +400,11 @@ else:
             with self.subTest(mode=mode):
                 calls.unlink(missing_ok=True)
                 self.env[b"FIXTURE_MODE"] = mode.encode()
+                native = ["--model", "合成/模型", "--", ""]
+                if mode == "ready":
+                    native[:0] = ["--approve", "-a", "--no-approve", "-na"]
                 args = ["--agent", "pi", "--spec-file", "-", "--item", "42", "--worktree", "current",
-                        "--keep-open", "--", "--model", "合成/模型", "--", ""]
+                        "--keep-open", "--", *native]
                 result = subprocess.run([self.root / "bin" / WORKER_ENTRY, *args], env=self.env,
                                         input=stdin, cwd=self.root, capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, code)
@@ -413,7 +417,7 @@ else:
                         frontend = shlex.split(shell)
                         self.assertEqual(frontend[:3], ["exec", str(self.script.resolve()), "--task-frontend"])
                         self.assertRegex(frontend[3], r"^orca-[0-9a-f]{24}$")
-                        self.assertEqual(frontend[4:], ["", "", "pi", "--model", "合成/模型", "--", ""])
+                        self.assertEqual(frontend[4:], ["", "", "pi", *native])
                     else:
                         self.assertIn(handle, invocation)
                     if invocation[1] == "worker-start":
@@ -429,8 +433,6 @@ else:
             ("claude", ["--permission-mode=plan"], "conflicts with"),
             ("codex", ["resume", "--last", "-s", "read-only"], "conflicts with"),
             ("codex", ["--yolo", "--dangerously-bypass-approvals-and-sandbox"], "at most once"),
-            ("pi", ["--no-approve"], "conflicts with"),
-            ("pi", ["--approve", "-a"], "at most once"),
             ("omp", ["--approval-mode", "write"], "conflicts with"),
             ("omp", ["--auto-approve", "--auto-approve"], "at most once"),
             ("opencode2", ["--auto", "--auto"], "at most once"),
@@ -728,8 +730,13 @@ class RealHcTests(Installation):
             ("claude", [], [b"--dangerously-skip-permissions"]),
             ("codex", [b"resume", b"--last", b"--", b"--yolo"],
              [b"--dangerously-bypass-approvals-and-sandbox"]),
-            ("pi", ["--model=合成/模型".encode(), b"--", b""], [b"--approve"]),
+            ("pi", [], []),
+            ("pi", ["--model=合成/模型".encode(), b"--", b""], []),
+            ("pi", [b"--approve"], []),
             ("pi", [b"-a", b"--", b""], []),
+            ("pi", [b"--no-approve"], []),
+            ("pi", [b"-na"], []),
+            ("pi", [b"--approve", b"-a", b"--no-approve", b"-na"], []),
             ("omp", [b"--model", b"fixture/model", b"--", b"quoted ' prompt"], [b"--auto-approve"]),
             ("omp", [b"--auto-approve"], []),
             ("opencode2", [b"--standalone", b"--prompt=--auto"], [b"--auto"]),
@@ -920,7 +927,7 @@ os.execve(orca, [orca, *args], os.environb | {b"HOME": orca_home})
                 if expected is not None:
                     self.assertNotIn(expected, owned["argv"])
                 record = json.loads((self.root / "record.json").read_text())
-                self.assertEqual(record["argv"], [arg.encode().hex() for arg in ["--approve", *args[-4:]]])
+                self.assertEqual(record["argv"], [arg.encode().hex() for arg in args[-4:]])
                 self.wait_for(lambda: [item["address"] for item in self.hc("ls", "--all")["terminals"]]
                               == [control["address"]])
                 survivor = self.hc("get", "unrelated")

@@ -59,17 +59,19 @@ Use `--worktree current` from an existing local Orca workspace or set `workspace
 
 Orca 1.4.287 offers `agent launch --surface terminal` to force the terminal surface for one official launch. It uses Orca's configured command and has no per-launch command override. `worker-start --agent` has no surface selector and follows Orca's launch settings. The v2 entry uses the explicit terminal handle and the pinned CLIs with their native configuration. Orca-managed launch profiles, accounts, approval flags and model selections are specific to official `agent launch`. Supply native argv after `--` when you need flags such as `--model`. A second `--` in a recognized native launch is preserved. For OpenCode 2, include `--standalone` in custom argv if you want the private server used by the default launch.
 
-The explicit v2 entry supplies the following per-launch flags when its frontend wraps a foreground Orca TUI. Ordinary wrapper entries, structured chat, non-interactive invocations, and v1 keep their existing behavior.
+The explicit v2 entry uses the following tool permission defaults when its frontend wraps a foreground Orca TUI. These defaults apply to the current launch. Each CLI manages its own persistent project trust. Ordinary wrapper entries, structured chat, non-interactive invocations, and v1 keep their existing behavior.
 
 | CLI checked | Flag | Native behavior |
 | --- | --- | --- |
 | Codex 0.172.0 | `--dangerously-bypass-approvals-and-sandbox` | Uses `danger-full-access` and `never` for command execution. Hook trust, workspace trust and login are separate. [Codex CLI reference](https://learn.chatgpt.com/docs/developer-commands?surface=cli) |
 | Claude Code 2.1.335 | `--dangerously-skip-permissions` | Starts in `bypassPermissions` mode. Claude retains its own startup checks, managed restrictions and hooks. [Claude Code permissions](https://code.claude.com/docs/en/permissions) |
-| Pi 1.6.1 | `--approve` | Trusts project-local resources for this run, including executable extensions. Enabled built-in tools already run with the process's OS permissions without per-call approval. [Pi project trust](https://github.com/earendil-works/pi/blob/v1.6.1/packages/coding-agent/docs/security.md) |
+| Pi 1.6.1 | None | Enabled built-in tools run with the process's OS permissions without per-call approval. Pi uses existing project trust and shows its native startup prompt for untrusted workspaces. [Pi project trust](https://github.com/earendil-works/pi/blob/v1.6.1/packages/coding-agent/docs/security.md) |
 | OMP 19.4.1 | `--auto-approve` | Starts in `yolo` mode. Explicit tool policies and restricted folders can still block or prompt. Account setup and first-run configuration migration follow OMP's own startup flow. [OMP approval modes](https://upd.dev/can1357/oh-my-pi/src/branch/main/docs/approval-mode.md) |
 | OpenCode 2.4.4 | `--auto` | Auto-approves requests that would ask. Explicit `deny` rules and hard-deny policies still apply. [OpenCode 2 permissions](https://opencode.ai/docs/permissions) |
 
-The launcher preserves a single explicit copy of the default flag or a recognized alias. It rejects duplicate approval flags and conflicting selectors such as Codex `--sandbox` or `--ask-for-approval`, Claude `--permission-mode`, Pi `--no-approve`, and OMP `--approval-mode` before creating a terminal. The launcher changes only argv. Select a trusted workspace and complete any CLI-native setup separately.
+For CLIs with a default flag, the launcher preserves a single explicit copy of that flag or a recognized alias. It rejects duplicate approval flags and conflicting selectors such as Codex `--sandbox` or `--ask-for-approval`, Claude `--permission-mode`, and OMP `--approval-mode` before creating a terminal.
+
+To explicitly control Pi's startup trust decision for project-local settings, resources and executable extensions, pass its native `--approve` or `-a`, or `--no-approve` or `-na`, after the launcher's `--`. The launcher forwards those options as supplied and lets Pi interpret them.
 
 The installed Orca 1.4.287 catalog resolves the following default terminal argv and expected foreground names. Orca may add launch settings and task input to its own launches.
 
