@@ -119,6 +119,20 @@ VALUES = {
     """.split()),
     "opencode2": {"-s", "--session", "--prompt", "--server"},
 }
+WORKER_APPROVAL = {
+    "claude": "--dangerously-skip-permissions",
+    "codex": "--dangerously-bypass-approvals-and-sandbox",
+    "pi": "--approve",
+    "omp": "--auto-approve",
+    "opencode2": "--auto",
+}
+WORKER_APPROVAL_ALIASES = {"codex": {"--yolo"}, "pi": {"-a"}, "omp": {"--yolo"}}
+WORKER_APPROVAL_CONFLICTS = {
+    "claude": {"--permission-mode"},
+    "codex": {"-a", "--ask-for-approval", "-s", "--sandbox", "--approve-for-me", "--not-so-yolo"},
+    "pi": {"--no-approve", "-na"},
+    "omp": {"--approval-mode"},
+}
 
 
 class WrapperError(Exception):
@@ -132,7 +146,13 @@ def diagnostic(message):
         pass  # The original PTY can already be closed during cleanup.
 
 
-def is_interactive(agent, args):
+def interactive_flags(agent, args, *, worker=False):
+    options = []
+    switches = FLAGS[agent]
+    if worker:
+        switches = switches | {WORKER_APPROVAL[agent]} | WORKER_APPROVAL_ALIASES.get(agent, set())
+        if agent == "pi":
+            switches |= WORKER_APPROVAL_CONFLICTS[agent]
     prompt = False
     resume = False
     index = 0
@@ -142,8 +162,8 @@ def is_interactive(agent, args):
         if arg == "--":
             if agent == "opencode2" or (agent in ("pi", "omp") and any(
                     value.startswith("-") for value in args[index:])):
-                return False
-            return not prompt and len(args) - index <= 1
+                return None
+            return options if not prompt and len(args) - index <= 1 else None
         if agent == "codex" and arg == "resume" and not (prompt or resume):
             resume = True
             continue
@@ -153,31 +173,46 @@ def is_interactive(agent, args):
             if index < len(args) and SESSION_ID.fullmatch(args[index]):
                 index += 1
             elif index < len(args) and not args[index].startswith("-"):
-                return False
+                return None
             continue
         flag, equals, value = arg.partition("=")
-        if arg in FLAGS[agent]:
+        if arg in switches:
+            options.append(arg)
             continue
         if agent in ("pi", "omp") and flag == "--mode":
             if equals:
                 if value != "text":
-                    return False
+                    return None
             elif index < len(args) and args[index] == "text":
                 index += 1
             else:
-                return False
+                return None
             continue
         if flag in VALUES[agent] or (agent == "claude" and flag == "--resume" and equals):
             if not equals:
                 if index == len(args) or args[index].startswith("-"):
-                    return False
+                    return None
                 index += 1
+            options.append(flag)
             continue
         if (agent == "opencode2" or arg.startswith("-") or prompt
                 or (arg and not any(c.isspace() for c in arg))):
-            return False
+            return None
         prompt = True
-    return True
+    return options
+
+
+def worker_approval_args(agent, flags):
+    default = WORKER_APPROVAL[agent]
+    conflicts = WORKER_APPROVAL_CONFLICTS.get(agent, set())
+    for flag in flags:
+        if flag in conflicts:
+            raise WrapperError(f"{flag} conflicts with the v2 worker default {default}")
+    accepted = {default} | WORKER_APPROVAL_ALIASES.get(agent, set())
+    count = sum(flag in accepted for flag in flags)
+    if count > 1:
+        raise WrapperError(f"specify the v2 worker approval flag {default} at most once")
+    return [] if count else [default]
 
 
 def foreground_orca_tty():
@@ -662,8 +697,10 @@ def worker_options(args):
         native = ["--standalone"] if options.agent == "opencode2" else []
     if options.worktree in ("new-child", "new-top-level"):
         parser.error("select an existing local workspace")
-    if not is_interactive(options.agent, native):
+    flags = interactive_flags(options.agent, native, worker=True)
+    if flags is None:
         parser.error("agent arguments must select a recognized interactive TUI launch")
+    worker_approval_args(options.agent, flags)
     return options, native
 
 
@@ -843,8 +880,7 @@ def start_worker(args):
         space = bot_space(bot) if bot is not None else configured_herdr_space(None)
     name = "orca-" + secrets.token_hex(12)
     bot_id = bot["id"] if bot is not None else None
-    frontend = [str(entry)] if space is None else [str(SCRIPT), "--task-frontend", name, space,
-                                                   bot_id or "", options.agent]
+    frontend = [str(SCRIPT), "--task-frontend", name, space or "", bot_id or "", options.agent]
     cmd = shlex.join(["exec", *frontend, *native])
     create, response = orca_call(orca, ["terminal", "create", "--worktree", options.worktree,
                                         "--title", f"hc {options.agent} task", "--command", cmd])
@@ -895,14 +931,17 @@ def start_worker(args):
                 diagnostic(f"could not close owned Orca terminal {handle} (OS error {error.errno})")
 
 
-def launch_cli(agent, args, space=None, name=None, bot=None):
-    wraps = (foreground_orca_tty() and is_interactive(agent, args)
-             and not (agent == "opencode2" and INLINE_OPENCODE_CONFIG.intersection(os.environb)))
-    if space is not None and not wraps:
+def launch_cli(agent, args, space=None, name=None, bot=None, *, worker=False):
+    flags = None
+    if (foreground_orca_tty()
+            and not (agent == "opencode2" and INLINE_OPENCODE_CONFIG.intersection(os.environb))):
+        flags = interactive_flags(agent, args, worker=worker)
+    if space is not None and flags is None:
         raise WrapperError("Herdr space registration requires a wrapped Orca task terminal")
     real = resolve_agent(agent)
-    if wraps:
-        attach_agent(agent, real, args, space, name, bot)
+    if flags is not None:
+        approval = worker_approval_args(agent, flags) if worker else []
+        attach_agent(agent, real, [*approval, *args], space, name, bot)
     else:
         os.execv(real, [str(real), *args])
 
@@ -921,7 +960,8 @@ def main():
             name, space, bot = args[1:4]
             if not NAME.fullmatch(name) or (bot and not SESSION_ID.fullmatch(bot)):
                 raise WrapperError("invalid task frontend identity")
-            launch_cli(args[4], args[5:], validate_herdr_space(os.fsencode(space)), name, bot or None)
+            space = validate_herdr_space(os.fsencode(space)) if space else None
+            launch_cli(args[4], args[5:], space, name, bot or None, worker=True)
         elif agent == WORKER_ENTRY:
             return start_worker(args)
         elif agent in FLAGS:

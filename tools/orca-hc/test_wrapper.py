@@ -116,10 +116,12 @@ elif command == "attach":
 
 
 class PtyProcess:
-    def __init__(self, executable, args, env):
+    def __init__(self, executable, args, env, *, stderr_fd=None):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             try:
+                if stderr_fd is not None:
+                    os.dup2(stderr_fd, 2)
                 os.execve(executable, [os.fsencode(executable), *args], env)
             finally:
                 os._exit(127)
@@ -313,6 +315,35 @@ class DirectTests(Installation):
         self.assertEqual(process.exit_code, 19)
         self.assert_passthrough(process.output, args, True)
 
+    def test_task_frontend_passthrough_preserves_native_args(self):
+        name = "orca-" + "a" * 24
+        args = [b"--model", b"a model", b"--", b""]
+        frontend = ["--task-frontend", name, "", "", "codex"]
+        run = subprocess.run([self.script, *frontend, *args], env=self.env,
+                             input=b"", capture_output=True, timeout=5)
+        self.assertEqual(run.returncode, 19)
+        self.assert_passthrough(run.stdout, args, False)
+
+        other_master, other_slave = pty.openpty()
+        self.addCleanup(os.close, other_master)
+        self.addCleanup(os.close, other_slave)
+        split = PtyProcess(self.script, [*frontend, *args], self.env, stderr_fd=other_slave)
+        self.addCleanup(split.close)
+        split.until(lambda: split.exit_code is not None)
+        self.assertEqual(split.exit_code, 19)
+        self.assert_passthrough(split.output, args, True)
+
+        for structured, native in ((True, args), (False, [b"exec", b"--json", b"probe"])):
+            with self.subTest(structured=structured):
+                env = self.env.copy()
+                if structured:
+                    env[b"ORCA_STRUCTURED_SESSION"] = b"1"
+                process = PtyProcess(self.script, [*frontend, *native], env)
+                self.addCleanup(process.close)
+                process.until(lambda: process.exit_code is not None)
+                self.assertEqual(process.exit_code, 19)
+                self.assert_passthrough(process.output, native, True)
+
     def test_opencode2_requires_pinned_major_two_and_leaves_old_entry_untouched(self):
         pinned = self.root / "agents/opencode2"
         old = self.root / "skip/opencode"
@@ -379,8 +410,10 @@ else:
                     self.assertEqual(cwd, str(self.root.resolve()))
                     if invocation[1] == "create":
                         shell = invocation[invocation.index("--command") + 1]
-                        self.assertEqual(shlex.split(shell), ["exec", str(self.root.resolve() / "bin/pi"),
-                                                             "--model", "合成/模型", "--", ""])
+                        frontend = shlex.split(shell)
+                        self.assertEqual(frontend[:3], ["exec", str(self.script.resolve()), "--task-frontend"])
+                        self.assertRegex(frontend[3], r"^orca-[0-9a-f]{24}$")
+                        self.assertEqual(frontend[4:], ["", "", "pi", "--model", "合成/模型", "--", ""])
                     else:
                         self.assertIn(handle, invocation)
                     if invocation[1] == "worker-start":
@@ -389,6 +422,25 @@ else:
                         self.assertEqual(payload, stdin.hex())
                     else:
                         self.assertEqual(payload, "")
+
+    def test_task_worker_rejects_conflicting_and_repeated_approval_options(self):
+        self.env[b"ORCA_CLI_COMMAND"] = b"/orca-must-not-run"
+        for agent, args, diagnostic in (
+            ("claude", ["--permission-mode=plan"], "conflicts with"),
+            ("codex", ["resume", "--last", "-s", "read-only"], "conflicts with"),
+            ("codex", ["--yolo", "--dangerously-bypass-approvals-and-sandbox"], "at most once"),
+            ("pi", ["--no-approve"], "conflicts with"),
+            ("pi", ["--approve", "-a"], "at most once"),
+            ("omp", ["--approval-mode", "write"], "conflicts with"),
+            ("omp", ["--auto-approve", "--auto-approve"], "at most once"),
+            ("opencode2", ["--auto", "--auto"], "at most once"),
+        ):
+            with self.subTest(agent=agent, args=args):
+                result = subprocess.run([self.root / "bin" / WORKER_ENTRY, "--agent", agent,
+                                         "--spec", "probe", "--", *args], env=self.env,
+                                        input=b"", capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(diagnostic.encode(), result.stderr)
 
     def test_task_worker_rejects_invalid_herdr_space_before_creating_terminal(self):
         orca = self.root / "orca"
@@ -466,7 +518,8 @@ else:
         self.assertEqual(subprocess.run(launch, env=self.env, timeout=10).returncode, 8)
         commands = [json.loads(line) for line in launch_log.read_text().splitlines()]
         self.assertEqual([c[4:6] for c in commands[:3]], [[SPACE, BOT], [SPACE, BOT], [OTHER_SPACE, OTHER_BOT]])
-        self.assertEqual(commands[3], ["exec", str(self.root.resolve() / "bin/pi")])
+        self.assertEqual(commands[3][:3], ["exec", str(self.script.resolve()), "--task-frontend"])
+        self.assertEqual(commands[3][4:], ["", "", "pi"])
         created, = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(created["name"], "甲")
         self.assertIs(created["focus"], False)
@@ -495,7 +548,7 @@ else:
                                                                   labels={"orca-wrapper": owner, "orca-bot": bot_id})))
                 self.assertEqual(subprocess.run(launch, env=self.env, timeout=10).returncode, 8)
                 latest = json.loads(launch_log.read_text().splitlines()[-1])
-                self.assertEqual(latest[4] if "--task-frontend" in latest else None, expected)
+                self.assertEqual(latest[4] or None, expected)
 
     def test_cleanup_checks_dispatch_terminal_and_hc_ownership(self):
         dispatch = "ctx_1234567890ab"
@@ -669,6 +722,34 @@ class RealHcTests(Installation):
                 process.until(lambda: all(item["address"] != address for item in self.hc("ls", "--all")["terminals"]))
                 self.assertEqual(self.hc("get", "unrelated")["address"], other["address"])
 
+    def test_task_frontend_passes_native_approval_and_preserves_options(self):
+        self.write_herdr_layout()
+        cases = (
+            ("claude", [], [b"--dangerously-skip-permissions"]),
+            ("codex", [b"resume", b"--last", b"--", b"--yolo"],
+             [b"--dangerously-bypass-approvals-and-sandbox"]),
+            ("pi", ["--model=合成/模型".encode(), b"--", b""], [b"--approve"]),
+            ("pi", [b"-a", b"--", b""], []),
+            ("omp", [b"--model", b"fixture/model", b"--", b"quoted ' prompt"], [b"--auto-approve"]),
+            ("omp", [b"--auto-approve"], []),
+            ("opencode2", [b"--standalone", b"--prompt=--auto"], [b"--auto"]),
+        )
+        for index, (agent, args, approval) in enumerate(cases):
+            with self.subTest(agent=agent, args=args):
+                name = "orca-" + f"{index:024x}"
+                space = SPACE if agent == "opencode2" else ""
+                frontend = ["--task-frontend", name, space, "", agent]
+                process = PtyProcess(self.script, [*frontend, *args], self.env)
+                self.addCleanup(process.close)
+                process.until(lambda: b"probe ready" in process.output)
+                record = json.loads((self.root / "record.json").read_text())
+                self.assertEqual(record["argv"], [arg.hex() for arg in approval + args])
+                self.assertEqual(self.hc("get", name)["labels"].get("herdr.space"), space or None)
+                os.write(process.fd, b"\x1c")
+                process.until(lambda: process.exit_code is not None)
+                process.until(lambda: not self.hc("ls", "--all")["terminals"])
+                self.assert_handoff_removed()
+
     def orca(self, *args):
         result = subprocess.run([REAL_ORCA, "terminal", *args, "--environment", "local", "--json"],
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=22, check=True)
@@ -783,9 +864,13 @@ sys.exit(main())
         prefix = shlex.join(["exec", "/usr/bin/env", "-i", *env_vars])
         self.write_executable(orca, f"orca, prefix = {REAL_ORCA!r}, {prefix!r}\n"
                               f"hc, hc_env = {str(self.root / 'hc')!r}, {self.hc_env()!r}\n"
+                              f"orca_home = {os.environb[b'HOME']!r}\n"
                               f"snapshot_path = {str(snapshot_path)!r}\n" + '''
 import json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
+if args[:2] == ["bot", "list"]:
+    print('{"ok":true,"result":{"bots":[]}}')
+    sys.exit(0)
 if args[:2] == ["terminal", "create"]:
     index = args.index("--command") + 1
     assert args[index].startswith("exec ")
@@ -802,7 +887,8 @@ elif args[:2] == ["orchestration", "worker-start"]:
             # Herdr enables keep when adopting a session.
             subprocess.run([hc, "keep", "--json", item["address"]], env=hc_env,
                            stdout=subprocess.DEVNULL, timeout=5, check=True)
-os.execv(orca, [orca, *args])
+# Orca's app metadata lives under the caller's home; the terminal and hc stay isolated.
+os.execve(orca, [orca, *args], os.environb | {b"HOME": orca_home})
 ''')
         control = self.hc("run", "--bg", "--name", "unrelated", "--label", "sentinel=unchanged",
                           "--", "/bin/sleep", "90")
@@ -823,7 +909,7 @@ os.execv(orca, [orca, *args])
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertTrue(result.stdout, result.stderr)
                 receipt = json.loads(result.stdout)
-                self.assertEqual(receipt["error"]["code"], "task_not_found")
+                self.assertEqual(receipt["error"]["code"], "task_not_found", receipt["error"].get("message"))
                 command = receipt["error"]["data"]["originalCommand"]
                 handle = command[command.index("--terminal") + 1]
                 snapshot = json.loads(snapshot_path.read_text())
@@ -834,7 +920,7 @@ os.execv(orca, [orca, *args])
                 if expected is not None:
                     self.assertNotIn(expected, owned["argv"])
                 record = json.loads((self.root / "record.json").read_text())
-                self.assertEqual(record["argv"], [arg.encode().hex() for arg in args[-4:]])
+                self.assertEqual(record["argv"], [arg.encode().hex() for arg in ["--approve", *args[-4:]]])
                 self.wait_for(lambda: [item["address"] for item in self.hc("ls", "--all")["terminals"]]
                               == [control["address"]])
                 survivor = self.hc("get", "unrelated")

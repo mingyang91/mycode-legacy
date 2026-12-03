@@ -57,7 +57,19 @@ root="$HOME/.local/libexec/orca-hc-wrapper-v2"
 
 Use `--worktree current` from an existing local Orca workspace or set `workspace_path` to the absolute path of another workspace already registered locally. Use `--item` to associate the dispatch with an Orca item and supply the task through `--spec`, `--spec-file` (including `-` for stdin), or `--task`. The launcher creates a terminal, waits for Orca's `tui-idle` signal, then calls `orca orchestration worker-start --terminal <handle>`. It forwards stdin to Orca's worker-start alone, keeps the calling directory for relative spec files, and returns Orca's JSON and exit code. Add `--keep-open` to retain the worker terminal after completion. See `--help` for the other selections. Startup failure and a confirmed `task_not_found` close the newly created terminal. When Orca may own the terminal, follow the worker-start receipt's recovery instructions.
 
-Orca 1.4.287 offers `agent launch --surface terminal` to force the terminal surface for one official launch. It uses Orca's configured command and has no per-launch command override. `worker-start --agent` has no surface selector and follows Orca's launch settings. The v2 entry uses the explicit terminal handle and the pinned CLIs with their native configuration. Orca-managed launch profiles, accounts, approval flags and model selections are specific to official `agent launch`. Supply the complete native argv after `--` when you need flags such as Pi's `--model` or OMP's `--approval-mode`.
+Orca 1.4.287 offers `agent launch --surface terminal` to force the terminal surface for one official launch. It uses Orca's configured command and has no per-launch command override. `worker-start --agent` has no surface selector and follows Orca's launch settings. The v2 entry uses the explicit terminal handle and the pinned CLIs with their native configuration. Orca-managed launch profiles, accounts, approval flags and model selections are specific to official `agent launch`. Supply native argv after `--` when you need flags such as `--model`. A second `--` in a recognized native launch is preserved. For OpenCode 2, include `--standalone` in custom argv if you want the private server used by the default launch.
+
+The explicit v2 entry supplies the following per-launch flags when its frontend wraps a foreground Orca TUI. Ordinary wrapper entries, structured chat, non-interactive invocations, and v1 keep their existing behavior.
+
+| CLI checked | Flag | Native behavior |
+| --- | --- | --- |
+| Codex 0.172.0 | `--dangerously-bypass-approvals-and-sandbox` | Uses `danger-full-access` and `never` for command execution. Hook trust, workspace trust and login are separate. [Codex CLI reference](https://learn.chatgpt.com/docs/developer-commands?surface=cli) |
+| Claude Code 2.1.335 | `--dangerously-skip-permissions` | Starts in `bypassPermissions` mode. Claude retains its own startup checks, managed restrictions and hooks. [Claude Code permissions](https://code.claude.com/docs/en/permissions) |
+| Pi 1.6.1 | `--approve` | Trusts project-local resources for this run, including executable extensions. Enabled built-in tools already run with the process's OS permissions without per-call approval. [Pi project trust](https://github.com/earendil-works/pi/blob/v1.6.1/packages/coding-agent/docs/security.md) |
+| OMP 19.4.1 | `--auto-approve` | Starts in `yolo` mode. Explicit tool policies and restricted folders can still block or prompt. Account setup and first-run configuration migration follow OMP's own startup flow. [OMP approval modes](https://upd.dev/can1357/oh-my-pi/src/branch/main/docs/approval-mode.md) |
+| OpenCode 2.4.4 | `--auto` | Auto-approves requests that would ask. Explicit `deny` rules and hard-deny policies still apply. [OpenCode 2 permissions](https://opencode.ai/docs/permissions) |
+
+The launcher preserves a single explicit copy of the default flag or a recognized alias. It rejects duplicate approval flags and conflicting selectors such as Codex `--sandbox` or `--ask-for-approval`, Claude `--permission-mode`, Pi `--no-approve`, and OMP `--approval-mode` before creating a terminal. The launcher changes only argv. Select a trusted workspace and complete any CLI-native setup separately.
 
 The installed Orca 1.4.287 catalog resolves the following default terminal argv and expected foreground names. Orca may add launch settings and task input to its own launches.
 
@@ -114,9 +126,9 @@ python3 -B tools/orca-hc/test_wrapper.py
 ORCA_HC_TEST_BINARY="$HOME/.local/bin/hc" python3 -B tools/orca-hc/test_wrapper.py
 ```
 
-The tests cover non-TTY and structured exec, mixed option positions, help/version, ambiguous options, byte-exact arguments and allowlisted environment, and startup and attach failure. This includes Claude `stream-json`, Codex `app-server` and `exec`, Pi and OMP print and structured modes, and OpenCode 2 subcommands. The real hc test checks all five foreground names, OSC 7501 idle, and removal after exit or detach while a control session stays live.
+The tests cover non-TTY and structured exec, mixed option positions, help/version, ambiguous options, byte-exact arguments and allowlisted environment, and startup and attach failure. This includes Claude `stream-json`, Codex `app-server` and `exec`, Pi and OMP print and structured modes, and OpenCode 2 subcommands. The real hc tests check all five foreground names and v2 approval argv, OSC 7501 idle, and removal after exit or detach while a control session stays live.
 
-Run the real Orca close regression from a worktree registered in a running local Orca instance. The tests create and close their own terminals with synthetic environment values and use an isolated hc home and socket.
+Run the real Orca regressions from an active Orca terminal with `ORCA_TERMINAL_HANDLE` in the test process's environment and a worktree registered in a running local Orca instance. The tests create and close their own terminals with synthetic environment values and use an isolated hc home and socket.
 
 ```sh
 ORCA_HC_TEST_BINARY="$HOME/.local/bin/hc" \
