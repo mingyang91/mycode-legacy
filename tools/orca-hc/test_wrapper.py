@@ -7,6 +7,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -18,6 +19,7 @@ import unittest
 
 WRAPPER = Path(__file__).with_name("orca-hc-wrapper.py")
 REAL_HC = os.getenv("ORCA_HC_TEST_BINARY")
+REAL_ORCA = os.getenv("ORCA_HC_TEST_ORCA")
 SYNTHETIC = b"example only \xff\nquotes ' \" dollar $ and spaces"
 ATTACHING = rb"attaching (orca-[0-9a-f]{24}) \((t[0-9a-z]+)\)"
 
@@ -44,6 +46,7 @@ else:
 
 MOCK_HC = r'''
 import json, os, pathlib, stat, subprocess, sys
+import time
 
 root = pathlib.Path(os.environ["FIXTURE_ROOT"])
 command, *args = sys.argv[1:]
@@ -56,21 +59,28 @@ session = root / "session"
 if command == "run":
     name = args[args.index("--name") + 1]
     data = dict(address="t9", name=name, state="live", labels={"orca-wrapper": name})
-    session.write_text(json.dumps(data))
+    if os.environ["FIXTURE_MODE"] == "start-fail":
+        session.write_text(json.dumps(data))
+        sys.exit(21)
     launch = args[args.index("--") + 1:]
-    path = pathlib.Path(launch[-1])
+    env = dict(os.environ, HC_TERMINAL_ID="t9", HC_TERMINAL_SOCKET=os.environ["HC_SOCKET"])
+    with (root / "inner").open("wb") as log:
+        bootstrap = subprocess.Popen(launch, stdin=subprocess.DEVNULL, stdout=log,
+                                     stderr=log, env=env, start_new_session=True)
+    data["pid"] = bootstrap.pid
+    session.write_text(json.dumps(data))
+    path = pathlib.Path(launch[-2]) / "socket"
+    deadline = time.monotonic() + 5
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.025)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     (root / "private-checked").touch()
-    if os.environ["FIXTURE_MODE"] == "start-fail":
-        sys.exit(21)
-    result = subprocess.run(launch, stdout=subprocess.PIPE, check=False)
-    assert result.returncode == 19
-    assert not path.exists()
-    (root / "inner").write_bytes(result.stdout)
     print(json.dumps(data))
 elif command == "get":
-    assert session.exists()
+    if not session.exists():
+        print('{"error":{"kind":"not_found"}}', file=sys.stderr)
+        sys.exit(3)
     print(session.read_text())
 elif command == "kill":
     assert args == [json.loads(session.read_text())["name"]]
@@ -81,6 +91,11 @@ elif command == "rm":
     print("{}")
 elif command == "attach":
     assert args == [json.loads(session.read_text())["name"]]
+    deadline = time.monotonic() + 5
+    while b"record=" not in (root / "inner").read_bytes():
+        if time.monotonic() >= deadline:
+            raise AssertionError("agent did not record the launch")
+        time.sleep(0.025)
     sys.exit(37)
 '''
 
@@ -252,16 +267,18 @@ class DirectTests(Installation):
         self.assertEqual(record["spawn"], SYNTHETIC.hex())
         self.assertIsNone(record["extra"])
         self.assertEqual(bytes.fromhex(record["path"]).split(b":")[0], self.env[b"ORCA_CLI_BIN_DIR"])
-        self.assertEqual((self.root / "calls").read_text().splitlines(), ["run", "attach", "get", "kill", "rm"])
+        self.assertEqual((self.root / "calls").read_text().splitlines(),
+                         ["run", "get", "attach", "get", "kill", "rm"])
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS attach lifecycle")
-    def test_startup_failure_cleans_unconsumed_file_and_created_session(self):
+    def test_startup_failure_cleans_created_session_without_sending_launch_data(self):
         self.env[b"FIXTURE_MODE"] = b"start-fail"
         process = self.start("claude", [b"--permission-mode=default"])
         process.until(lambda: process.exit_code is not None)
         self.assertEqual(process.exit_code, 1)
         self.assertIn(b"hc run failed (exit 21)", process.output)
-        self.assertTrue((self.root / "private-checked").exists())
+        self.assertFalse((self.root / "private-checked").exists())
+        self.assertFalse((self.root / "inner").exists())
         self.assert_handoff_removed()
         self.assertFalse((self.root / "session").exists())
         self.assertEqual((self.root / "calls").read_text().splitlines(), ["run", "get", "kill", "rm"])
@@ -324,6 +341,110 @@ class RealHcTests(Installation):
                 self.assertEqual(process.exit_code, 0)
                 process.until(lambda: all(item["address"] != address for item in self.hc("ls", "--all")["terminals"]))
                 self.assertEqual(self.hc("get", "unrelated")["address"], other["address"])
+
+    def orca(self, *args):
+        result = subprocess.run([REAL_ORCA, "terminal", *args, "--environment", "local", "--json"],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=22, check=True)
+        return json.loads(result.stdout)["result"]
+
+    def wait_for(self, probe):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            result = probe()
+            if result:
+                return result
+            time.sleep(0.05)
+        self.fail("Orca terminal expectation timed out")
+
+    def open_orca_frontend(self, title, executable, *args):
+        synthetic_env = dict(self.env)
+        synthetic_env[b"ORCA_AGENT_SESSION_SPAWN_TOKEN"] = b"synthetic-close-probe"
+        clean_env = [os.fsdecode(key + b"=" + value) for key, value in synthetic_env.items()]
+        # Keep the Orca shell as an ancestor, like a terminal-worker launch.
+        command = shlex.join(["/usr/bin/env", "-i", *clean_env, str(executable), *args])
+        result = self.orca("create", "--worktree", f"path:{WRAPPER.resolve().parents[2]}",
+                           "--title", title, "--command", command)
+        return result.get("terminal", result)["handle"]
+
+    @unittest.skipUnless(REAL_ORCA, "set ORCA_HC_TEST_ORCA to the local Orca CLI")
+    def test_orca_terminal_close_removes_its_session(self):
+        outer = self.root / "outer"
+        self.write_executable(outer, """import os, sys
+print(f"probe-outer={os.getpid()}", flush=True)
+os.execv(sys.argv[1], sys.argv[1:])
+""")
+        daemon_pid = None
+        other = None
+        for agent, option in (("claude", "--permission-mode=default"), ("codex", "--model=app-server")):
+            with self.subTest(agent=agent):
+                handle = self.open_orca_frontend(f"hc close regression {agent}", outer,
+                                                 str(self.root / "bin" / agent), option)
+                closed = False
+                try:
+                    def attached():
+                        rows = self.orca("read", "--terminal", handle, "--limit", "80")["terminal"]["tail"]
+                        output = "\n".join(rows).encode()
+                        session = re.search(ATTACHING, output)
+                        pid = re.search(rb"^probe-outer=(\d+)", output, re.M)
+                        if session and pid and b"probe ready" in output:
+                            return session, pid
+
+                    session, pid = self.wait_for(attached)
+                    name, address = (value.decode() for value in session.groups())
+                    live = self.hc("get", name)
+                    self.assertEqual(live["address"], address)
+                    self.assertEqual(live["state"], "live")
+                    command_name = subprocess.check_output(
+                        ["/bin/ps", "-p", pid[1].decode(), "-o", "ucomm="]).strip().decode()
+                    self.assertEqual(command_name, agent)
+                    self.assert_handoff_removed()
+
+                    if other is None:
+                        # The first launch starts a cold daemon from the Orca terminal.
+                        daemon_pid = self.hc("server", "status")["pid"]
+                        other = self.hc("run", "--bg", "--name", "unrelated", "--", "/bin/sleep", "90")
+                    self.orca("close", "--terminal", handle)
+                    closed = True
+                    self.wait_for(lambda: all(item["address"] != address
+                                              for item in self.hc("ls", "--all")["terminals"]))
+                    self.assertEqual(self.hc("server", "status")["pid"], daemon_pid)
+                    survivor = self.hc("get", "unrelated")
+                    self.assertEqual(survivor["address"], other["address"])
+                    self.assertEqual(survivor["state"], "live")
+                    self.assert_handoff_removed()
+                finally:
+                    if not closed:
+                        self.orca("close", "--terminal", handle)
+
+    @unittest.skipUnless(REAL_ORCA, "set ORCA_HC_TEST_ORCA to the local Orca CLI")
+    def test_orca_terminal_close_before_handoff(self):
+        outer = self.root / "outer"
+        self.write_executable(outer, """import runpy, signal, sys
+
+def pause_before_connect(*args):
+    signal.pause()
+
+sys.argv = sys.argv[1:]
+main = runpy.run_path(sys.argv[0])["main"]
+main.__globals__["send_launch"] = pause_before_connect
+sys.exit(main())
+""")
+        handle = self.open_orca_frontend("hc close before launch handoff", outer,
+                                        str(self.root / "bin/codex"))
+        closed = False
+        try:
+            endpoints = self.wait_for(lambda: list((self.root / "private").glob("orca-*/socket")))
+            self.assertEqual(len(endpoints), 1)
+            live = self.hc("get", endpoints[0].parent.name)
+            self.assertEqual(live["state"], "live")
+            self.orca("close", "--terminal", handle)
+            closed = True
+            self.wait_for(lambda: all(item["address"] != live["address"]
+                                      for item in self.hc("ls", "--all")["terminals"]))
+            self.assert_handoff_removed()
+        finally:
+            if not closed:
+                self.orca("close", "--terminal", handle)
 
 
 if __name__ == "__main__":

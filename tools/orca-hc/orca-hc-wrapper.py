@@ -10,9 +10,11 @@ from pathlib import Path
 import re
 import secrets
 import select
+import socket
 import stat
 import subprocess
 import sys
+import syslog
 import tempfile
 import time
 
@@ -22,7 +24,11 @@ ROOT = SCRIPT.parent
 HARD_LIMIT = 1024 * 1024
 HC_TIMEOUT = 10
 ADDRESS = re.compile(r"t[0-9a-z]{1,24}")
+NAME = re.compile(r"orca-[0-9a-f]{24}")
 SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+# Darwin's <sys/un.h> exposes these options to C, but Python does not export them.
+SOL_LOCAL = 0
+LOCAL_PEERPID = 2
 
 # Orca's terminal identity, CLI routing, and terminal agent hooks.
 ORCA_KEYS = frozenset(b"""
@@ -148,29 +154,16 @@ def without_orca():
     return {key: value for key, value in os.environb.items() if not key.startswith(b"ORCA_")}
 
 
-def write_launch_file(path, real, args):
+def launch_data(real, args):
     fields = [os.fsencode(real), *(os.fsencode(arg) for arg in args)]
     env = [key + b"=" + value for key, value in os.environb.items() if key in ORCA_KEYS]
     contents = b"\0".join([str(len(fields)).encode(), *fields, *env, b""])
     if len(contents) > HARD_LIMIT:
         raise WrapperError("launch data exceeds the handoff size limit")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(contents)
+    return contents
 
 
-def launch_agent(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        parent = path.parent.lstat()
-        if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600
-                or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) != 0o700
-                or not stat.S_ISDIR(parent.st_mode)):
-            raise WrapperError("handoff permissions are invalid")
-        path.unlink()
-        contents = stream.read(HARD_LIMIT + 1)
+def launch_agent(contents):
     if len(contents) > HARD_LIMIT or not contents.endswith(b"\0"):
         raise WrapperError("handoff data is incomplete")
     count, *fields = contents[:-1].split(b"\0")
@@ -220,82 +213,160 @@ def owned_address(data, name):
     return address
 
 
-def cleanup_session(hc, env, name, address):
-    current = hc_call(hc, env, "get", name)
-    if current is None:
-        return
+def verify_session(current, name, address):
     found = owned_address(current, name)
     labels = current.get("labels")
     if (not isinstance(labels, dict) or labels.get("orca-wrapper") != name
             or (address is not None and found != address)):
         raise WrapperError("hc session ownership could not be verified")
+
+
+def cleanup_session(hc, env, name, address):
+    current = hc_call(hc, env, "get", name)
+    if current is None:
+        return
+    verify_session(current, name, address)
     if current.get("state") == "live":
         hc_call(hc, env, "kill", name)
     hc_call(hc, env, "rm", name)
 
 
-def remove_handoff(path):
-    path.unlink(missing_ok=True)
-    try:
-        path.parent.rmdir()
-    except FileNotFoundError:
-        pass
+def peer_pid(connection):
+    return connection.getsockopt(SOL_LOCAL, LOCAL_PEERPID)
 
 
-def supervise(parent, ready, hc, env, name, real, args):
-    handoff = None
-    attempted = False
-    address = None
+def exit_event(pid):
+    return select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                         flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                         fflags=select.KQ_NOTE_EXIT)
+
+
+def accept_frontend(directory, frontend):
+    endpoint = directory / "socket"
+    old_umask = os.umask(0o077)
     try:
-        os.setsid()
-        with closing(select.kqueue()) as queue:
-            # Register before startup. The kernel follows this exact process across exec.
-            event = select.kevent(parent, filter=select.KQ_FILTER_PROC,
-                                  flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
-                                  fflags=select.KQ_NOTE_EXIT)
-            queue.control([event], 0)
-            if os.getppid() != parent:
-                return
-            old_umask = os.umask(0o077)
+        os.mkdir(directory, 0o700)
+    finally:
+        os.umask(old_umask)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            old_umask = os.umask(0o177)
             try:
-                handoff = Path(tempfile.mkdtemp(prefix="orca-hc-")).resolve() / "launch"
-                write_launch_file(handoff, real, args)
+                listener.bind(str(endpoint))
             finally:
                 os.umask(old_umask)
-            attempted = True
-            started = hc_call(hc, env, "run", "--bg", "--name", name, "--no-parent",
-                              "--no-notify", "--label", f"orca-wrapper={name}", "--",
-                              SCRIPT, "--launch", handoff)
-            if started is None:
-                raise WrapperError("hc run did not return a session")
-            address = owned_address(started, name)
-            deadline = time.monotonic() + HC_TIMEOUT
-            while handoff.exists():
-                if time.monotonic() >= deadline or queue.control(None, 1, 0.025):
-                    raise WrapperError("agent did not consume its launch handoff")
-            remove_handoff(handoff)
-            handoff = None
-            os.write(ready, address.encode())
-            os.close(ready)
-            ready = None
+            listener.listen(1)
+            listener.settimeout(HC_TIMEOUT)
+            with closing(select.kqueue()) as queue:
+                incoming = select.kevent(listener.fileno(), filter=select.KQ_FILTER_READ,
+                                         flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT)
+                events = queue.control([exit_event(frontend), incoming], 2, HC_TIMEOUT)
+                if not events or any(event.filter == select.KQ_FILTER_PROC for event in events):
+                    raise WrapperError("frontend did not connect before exiting or timing out")
+            connection, _ = listener.accept()
+    finally:
+        endpoint.unlink(missing_ok=True)
+        directory.rmdir()
+    if peer_pid(connection) != frontend:
+        connection.close()
+        raise WrapperError("handoff frontend identity could not be verified")
+    connection.settimeout(HC_TIMEOUT)
+    return connection
+
+
+def error_detail(error):
+    if isinstance(error, WrapperError):
+        return str(error)
+    if isinstance(error, TimeoutError):
+        return "launch handoff timed out"
+    return f"OS error {error.errno}"
+
+
+def watch_frontend(connection, frontend, delivery, hc, env, name, address):
+    syslog.openlog("orca-hc-wrapper", syslog.LOG_PID)
+    try:
+        with closing(select.kqueue()) as queue:
+            # The connected peer must answer after registration. This rules out
+            # a recycled PID, while kqueue follows the frontend across exec.
+            queue.control([exit_event(frontend)], 0)
+            with connection, os.fdopen(delivery, "wb") as agent:
+                connection.sendall(address.encode() + b"\n")
+                with connection.makefile("rb") as wire:
+                    contents = wire.read(HARD_LIMIT + 1)
+                if not contents or len(contents) > HARD_LIMIT:
+                    raise WrapperError("launch handoff was empty or too large")
+                agent.write(contents)
+                agent.flush()
+                del contents
+                connection.sendall(b"+")
             queue.control(None, 1)
     except (WrapperError, OSError) as error:
-        detail = str(error) if isinstance(error, WrapperError) else f"OS error {error.errno}"
-        diagnostic(f"{name}: {detail}")
+        syslog.syslog(syslog.LOG_ERR, f"{name} ({address}): {error_detail(error)}")
     finally:
-        if handoff is not None:
+        try:
+            cleanup_session(hc, env, name, address)
+        except (WrapperError, OSError) as error:
+            syslog.syslog(syslog.LOG_ERR, f"{name} ({address}): cleanup failed: {error_detail(error)}")
+
+
+def launch_from_hc(directory, frontend):
+    name = directory.name
+    address = os.environ.get("HC_TERMINAL_ID", "")
+    if (not directory.is_absolute() or not NAME.fullmatch(name)
+            or frontend <= 0 or not ADDRESS.fullmatch(address)):
+        raise WrapperError("hc bootstrap identity is invalid")
+    env = without_orca()
+    if not env.get(b"HC_TERMINAL_SOCKET"):
+        raise WrapperError("hc bootstrap did not receive its daemon socket")
+    env[b"HC_SOCKET"] = env[b"HC_TERMINAL_SOCKET"]
+
+    with accept_frontend(directory, frontend) as connection:
+        read_fd, write_fd = os.pipe()
+        child = os.fork()
+        if child == 0:
             try:
-                remove_handoff(handoff)
-            except OSError as error:
-                diagnostic(f"{name}: could not remove the private handoff (OS error {error.errno})")
-        if attempted:
+                os.close(read_fd)
+                os.setsid()
+                # Reparent the watcher away from both terminal process trees.
+                if os.fork() == 0:
+                    with open(os.devnull, "r+b") as null:
+                        for fd in range(3):
+                            os.dup2(null.fileno(), fd)
+                    watch_frontend(connection, frontend, write_fd, ROOT / "hc", env, name, address)
+            finally:
+                os._exit(0)
+        os.close(write_fd)
+    os.waitpid(child, 0)
+    with os.fdopen(read_fd, "rb") as stream:
+        launch_agent(stream.read(HARD_LIMIT + 1))
+
+
+def send_launch(directory, bootstrap, address, contents):
+    endpoint = directory / "socket"
+    deadline = time.monotonic() + HC_TIMEOUT
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(HC_TIMEOUT)
+        while True:
             try:
-                cleanup_session(hc, env, name, address)
-            except (WrapperError, OSError) as error:
-                detail = str(error) if isinstance(error, WrapperError) else f"OS error {error.errno}"
-                diagnostic(f"{name}: cleanup failed: {detail}")
-        if ready is not None:
-            os.close(ready)
+                info = endpoint.lstat()
+                if (not stat.S_ISSOCK(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                        or info.st_uid != os.getuid()):
+                    raise WrapperError("handoff socket permissions are invalid")
+                connection.connect(str(endpoint))
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if time.monotonic() >= deadline:
+                    raise WrapperError("hc bootstrap did not open its launch socket") from None
+                time.sleep(0.025)
+        if peer_pid(connection) != bootstrap:
+            raise WrapperError("handoff bootstrap identity could not be verified")
+        with connection.makefile("rb") as wire:
+            if wire.readline(32) != address.encode() + b"\n":
+                raise WrapperError("hc watcher did not confirm its session address")
+            connection.sendall(contents)
+            connection.shutdown(socket.SHUT_WR)
+            if wire.read(1) != b"+":
+                raise WrapperError("hc watcher did not deliver the launch data")
 
 
 def attach_agent(agent, real, args):
@@ -306,20 +377,31 @@ def attach_agent(agent, real, args):
     if identity(hc) != identity(attach) and not filecmp.cmp(hc, attach, shallow=False):
         raise WrapperError(f"refresh attach/{agent} after updating hc")
     name = "orca-" + secrets.token_hex(12)
+    directory = Path(tempfile.gettempdir()).resolve() / name
+    contents = launch_data(real, args)
     env = without_orca()
-    parent = os.getpid()
-    read_fd, write_fd = os.pipe()
-    if os.fork() == 0:
-        os.close(read_fd)
+    address = None
+    try:
+        started = hc_call(hc, env, "run", "--bg", "--rm", "--name", name, "--no-parent",
+                          "--no-notify", "--label", f"orca-wrapper={name}", "--",
+                          SCRIPT, "--launch", directory, str(os.getpid()))
+        if started is None:
+            raise WrapperError("hc run did not return a session")
+        address = owned_address(started, name)
+        current = hc_call(hc, env, "get", name)
+        if current is None:
+            raise WrapperError("hc bootstrap exited before the launch handoff")
+        verify_session(current, name, address)
+        bootstrap = current.get("pid")
+        if type(bootstrap) is not int or bootstrap <= 0:
+            raise WrapperError("hc did not return its bootstrap PID")
+        send_launch(directory, bootstrap, address, contents)
+    except (WrapperError, OSError) as error:
         try:
-            supervise(parent, write_fd, hc, env, name, real, args)
-        finally:
-            os._exit(0)
-    os.close(write_fd)
-    with os.fdopen(read_fd, "rb") as stream:
-        address = stream.read(32).decode("ascii")
-    if not ADDRESS.fullmatch(address):
-        raise WrapperError(f"{name}: startup failed before attach")
+            cleanup_session(hc, env, name, address)
+        except (WrapperError, OSError) as cleanup_error:
+            diagnostic(f"{name}: cleanup failed: {error_detail(cleanup_error)}")
+        raise WrapperError(f"{name}: {error_detail(error)}") from None
     diagnostic(f"attaching {name} ({address})")
     os.execve(attach, [str(attach), "attach", name], env)
 
@@ -328,8 +410,10 @@ def main():
     agent = Path(sys.argv[0]).name
     args = sys.argv[1:]
     try:
-        if agent == SCRIPT.name and len(args) == 2 and args[0] == "--launch":
-            launch_agent(Path(args[1]))
+        if agent == SCRIPT.name and len(args) == 3 and args[0] == "--launch":
+            if not args[2].isascii() or not args[2].isdigit() or len(args[2]) > 10:
+                raise WrapperError("handoff frontend PID is invalid")
+            launch_from_hc(Path(args[1]), int(args[2]))
         elif agent in FLAGS:
             real = resolve_agent(agent)
             if foreground_orca_tty() and is_interactive(agent, args):

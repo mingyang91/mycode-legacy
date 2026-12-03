@@ -37,9 +37,10 @@ The `attach/` files must be named `claude` and `codex`. macOS reports the filena
 
 ## Session lifecycle
 
-- The wrapper starts a uniquely named `hc run --bg --name …` session in the caller's working directory. The command given to hc is a small bootstrap mode of the same script. It consumes the launch file and execs the resolved real agent. hc metadata receives the bootstrap command and handoff path. The original CLI arguments and Orca environment values go through the private handoff.
-- The handoff lives in a mode-0700 directory. Its file is created at mode 0600 and unlinked before the bootstrap reads it. The launch data carries the exact argument and environment bytes. The bootstrap restores only the allowlisted Orca terminal identity, CLI routing and hook variables. It adds `ORCA_CLI_BIN_DIR` to `PATH` in the wrapped agent when needed.
-- The foreground process execs the named hc binary and attaches. The startup line shows the hc name and address. A detached supervisor watches the exact foreground PID through exec using macOS `kqueue`. On exit, failed attach, or `Ctrl+\` detach, it verifies the hc name and ownership label, ends that session if live, and removes its record. Cleanup runs as the frontend exits and may finish after the caller receives its exit status.
+- The wrapper starts a uniquely named `hc run --bg --rm --name …` session in the caller's working directory. The hc bootstrap opens a mode-0600 Unix socket in a mode-0700 directory. Each side verifies its peer PID using macOS socket credentials before sending the original arguments and allowlisted Orca environment bytes. The bootstrap removes the socket and directory as soon as the connection is accepted. Launch data stays in sockets and pipes. The agent gets `ORCA_CLI_BIN_DIR` on `PATH` when needed.
+- The hc bootstrap starts a watcher outside both terminal process trees. The watcher registers the connected frontend PID with `kqueue` before it accepts the launch data. The frontend then execs the named hc binary and attaches. Its startup line shows the hc name and address. On terminal close, normal exit, failed attach, or `Ctrl+\` detach, the watcher verifies the session name, address, and ownership label before killing or removing it. hc also removes completed sessions through `--rm`. Cleanup can finish after the terminal close command returns.
+
+Orca's terminal close reaps descendants across process groups. With version `6e4fced`, `ps` showed the supervisor was still a child of the named foreground process despite its separate process group. On Orca 1.4.287, closing either isolated test terminal removed both PIDs and left that hc session `live`. Starting the watcher from hc keeps it available for the exit event. Watcher failures go to the macOS system log as `orca-hc-wrapper` with the session name and address.
 
 ## Verify directly
 
@@ -50,7 +51,17 @@ python3 -B tools/orca-hc/test_wrapper.py
 ORCA_HC_TEST_BINARY="$HOME/.local/bin/hc" python3 -B tools/orca-hc/test_wrapper.py
 ```
 
-The tests cover non-TTY exec, mixed option positions and `--flag=value`, Claude `stream-json`, Codex `app-server` and `exec`, help/version, ambiguous options, byte-exact arguments and environment, terminal identity gating, and private handoff removal on startup and attach failure. The real hc test verifies the foreground names, sees both synthetic agents reach idle on the attached session's address, and checks removal after normal exit and detach while a separate hc session remains live.
+The tests cover non-TTY exec, mixed option positions and `--flag=value`, Claude `stream-json`, Codex `app-server` and `exec`, help/version, ambiguous options, byte-exact arguments and environment, terminal identity gating, and startup and attach failure. The real hc test verifies the foreground names, sees both synthetic agents reach idle on the attached session's address, and checks removal after normal exit and detach while a separate hc session remains live.
+
+Run the real Orca close regression from a worktree registered in a running local Orca instance. The tests create and close their own terminals with synthetic environment values and use an isolated hc home and socket.
+
+```sh
+ORCA_HC_TEST_BINARY="$HOME/.local/bin/hc" \
+ORCA_HC_TEST_ORCA=/Applications/Orca.app/Contents/Resources/bin/orca \
+python3 -B tools/orca-hc/test_wrapper.py
+```
+
+The close test checks that Claude starts from a cold daemon, then closes Claude and Codex through `orca terminal close`. It checks the recorded addresses, the live control session, the daemon PID and the empty handoff directory. A separate test closes a Codex terminal while the bootstrap is still waiting for the handoff connection.
 
 To check a standalone install outside Orca, run `"$root/bin/claude" --version` and `"$root/bin/codex" --version`. In a new local Orca terminal, invoke `"$root/bin/claude"` or `"$root/bin/codex"` directly and check the reported name using `hc get <name>`. Leave the agent normally or detach with `Ctrl+\`, then use `hc ls --all` to confirm its removal.
 
